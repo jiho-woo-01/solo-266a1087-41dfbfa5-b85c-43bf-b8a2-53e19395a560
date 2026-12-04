@@ -26,5 +26,39 @@ services:
       retries: 5
       start_period: 5s
 
+  # 大批量网页演示的临时样例（默认不随 up 启动，需显式带 --profile demo）。
+  # 写入 2000 张 WX-DEMO-* 样例单（幂等），与主服务共用同一数据卷：
+  #   docker compose --profile demo run --rm seed-demo
+  # 清理临时样例（只删 WX-DEMO-*，内置单据不受影响）：
+  #   docker compose --profile demo run --rm seed-demo-clean
+  seed-demo:
+    image: repair-undo:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      - repair-undo
+    volumes:
+      - repair-data:/app/data
+    environment:
+      - REPAIR_DB_PATH=/app/data/repair.db
+    entrypoint: ["python", "scripts/seed_demo.py"]
+    command: ["--count", "2000"]
+    restart: "no"
+
+  seed-demo-clean:
+    image: repair-undo:latest
+    profiles: ["demo"]
+    depends_on:
+      - repair-undo
+    volumes:
+      - repair-data:/app/data
+    environment:
+      - REPAIR_DB_PATH=/app/data/repair.db
+    entrypoint: ["python", "scripts/seed_demo.py"]
+    command: ["--clean"]
+    restart: "no"
+
 volumes:
   repair-data:

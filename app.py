@@ -31,6 +31,17 @@ from typing import Any
 
 from flask import Flask, abort, jsonify, redirect, render_template, request, url_for, flash
 
+# ---------------------------------------------------------------------------
+# 大批量批改的 SQL 体量约束
+# ---------------------------------------------------------------------------
+# SQLite 单条语句的绑定参数上限（较新版本通常为 32766，保守按 999 处理）。
+# 临时表批量写入按该上限分块，保证任何单条 SQL 的参数个数都不超限。
+SQL_PARAM_LIMIT = 999
+# 临时表每写入一个 id 只占 1 个参数，块大小直接取参数上限，2000 个 id 仅需 3 条 INSERT。
+BATCH_ID_CHUNK = SQL_PARAM_LIMIT
+# 批改整笔事务允许执行的 SQL 语句数上限（含临时表操作与 BEGIN/COMMIT，不含随后的页面查询）。
+BATCH_SQL_BUDGET = 200
+
 BASE_DIR = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "repair.db"
 
@@ -365,18 +376,18 @@ def edit_order(
     return {"commit_no": commit_no, "changes": changes}
 
 
-def batch_edit(
-    conn: sqlite3.Connection,
+def prepare_batch_inputs(
     order_ids: list[Any],
     updates: dict[str, Any],
-    *,
-    note: str = "",
-    actor: str = "web-batch",
-) -> dict[str, Any]:
-    """批量批改优先级/处理组：整批一个事务、一个提交号，仅记录实际变化。"""
-    if not order_ids:
-        raise EditError("请至少勾选一张维修单。")
+) -> tuple[list[int], dict[str, str]]:
+    """
+    批改的“整理清单”阶段：纯 Python 计算，不触碰数据库写事务。
 
+    - 白名单校验并规范化「优先级 / 处理组」新值（非法枚举直接抛 EditError）；
+    - 解析全部勾选 id，去重且**保持首次出现的勾选顺序**，非法 id 抛 EditError。
+
+    这一阶段不获取任何写锁，因此期间其他请求的单张更正（edit_order）可以照常入库。
+    """
     clean_updates: dict[str, str] = {}
     for key, raw in (updates or {}).items():
         if key in BATCH_FIELDS and raw is not None and str(raw).strip() != "":
@@ -384,7 +395,9 @@ def batch_edit(
     if not clean_updates:
         raise EditError("请至少选择一个要批改的字段（优先级或处理组），“不修改”的字段不会提交。")
 
-    # 去重并保持勾选顺序；非法 id 直接报错（整批回滚）
+    if not order_ids:
+        raise EditError("请至少勾选一张维修单。")
+
     unique_ids: list[int] = []
     seen: set[int] = set()
     for raw_id in order_ids:
@@ -392,58 +405,236 @@ def batch_edit(
             oid = int(raw_id)
         except (TypeError, ValueError):
             raise EditError(f"非法的维修单 id：{raw_id!r}")
-        if oid not in seen:
+        if oid not in seen:  # 重复单号只处理一次，并保留第一次出现时的勾选顺序
             seen.add(oid)
             unique_ids.append(oid)
+    return unique_ids, clean_updates
 
-    all_changes: list[dict[str, Any]] = []
-    touched_nos: list[str] = []
-    ts = now_str()
 
-    for oid in unique_ids:
-        order = conn.execute("SELECT * FROM repair_orders WHERE id = ?", (oid,)).fetchone()
-        if order is None:
-            raise EditError(f"维修单不存在：id={oid}")
-        row_changes: list[dict[str, Any]] = []
-        for key, new_val in clean_updates.items():
-            column = FIELD_SPECS[key]["column"]
-            old_val = str(order[column] if order[column] is not None else "")
-            if old_val != new_val:
-                row_changes.append(
-                    {
-                        "order_id": oid,
-                        "order_no": order["order_no"],
-                        "field": key,
-                        "field_label": FIELD_SPECS[key]["label"],
-                        "old": old_val,
-                        "new": new_val,
-                    }
-                )
-        if row_changes:
-            touched_nos.append(order["order_no"])
-            for ch in row_changes:
-                column = FIELD_SPECS[ch["field"]]["column"]
-                conn.execute(
-                    f"UPDATE repair_orders SET {column} = ?, updated_at = ? WHERE id = ?",
-                    (ch["new"], ts, oid),
-                )
-            all_changes.extend(row_changes)
-
-    if not all_changes:
-        raise EditError("所选新值与当前值全部相同，没有实际变更，未生成提交号。")
-
-    commit_no = _insert_commit(
-        conn,
-        kind="batch-edit",
-        note=note.strip() or f"批量批改 {len(touched_nos)} 张维修单的优先级/处理组",
-        actor=actor,
-        changes=all_changes,
+def _insert_commit_bulk(
+    conn: sqlite3.Connection,
+    *,
+    kind: str,
+    note: str,
+    actor: str,
+    changes: list[dict[str, Any]],
+) -> str:
+    """在当前事务内插入提交与字段镜像（镜像用 executemany 批量写），返回提交号。"""
+    next_seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 AS s FROM commits").fetchone()["s"]
+    commit_no = f"TX-{next_seq:06d}"
+    conn.execute(
+        "INSERT INTO commits (seq, commit_no, kind, note, actor, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (next_seq, commit_no, kind, note, actor, now_str()),
     )
+    if changes:
+        conn.executemany(
+            """INSERT INTO commit_changes
+               (commit_seq, commit_no, order_id, order_no, field_name, field_label,
+                old_value, new_value)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                (
+                    next_seq,
+                    commit_no,
+                    ch["order_id"],
+                    ch["order_no"],
+                    ch["field"],
+                    ch["field_label"],
+                    ch["old"],
+                    ch["new"],
+                )
+                for ch in changes
+            ],
+        )
+    return commit_no
+
+
+def batch_edit(
+    order_ids: list[Any],
+    updates: dict[str, Any],
+    db_path: str | Path,
+    *,
+    note: str = "",
+    actor: str = "web-batch",
+) -> dict[str, Any]:
+    """
+    大批量批改优先级/处理组（集合式 SQL，整笔一个事务、一个提交号）。
+
+    与逐单查询/逐字段写库的旧实现不同，这里：
+      1. 先在 Python 内完成清单整理（prepare_batch_inputs），不持有写锁，单张更正可交错入库；
+      2. 打开独立连接并以 BEGIN IMMEDIATE **第一时间取得写权限**，随后所有库值快照与字段
+         前后镜像都基于“取得写权限之后”的库值生成——准备期间完成的任何单张更正都会被读到；
+      3. 用临时表 + 单条集合式 UPDATE 完成批改，不存在的单 / 台账写入失败均抛错，触发整笔回滚；
+      4. 重复单号只处理一次；保留勾选顺序、原回执字段（commits/commit_changes 结构不变）和
+         “无变化不产生提交号”的处理规则；
+      5. 返回 sql_count：本笔事务实际执行的 SQL 条数（含临时表操作与 BEGIN/COMMIT，
+         不含随后的页面查询），供自测核对 BATCH_SQL_BUDGET 预算。
+    """
+    # ---- 阶段 1：整理清单（纯 Python，无写锁；期间单张更正可照常入库）----
+    unique_ids, clean_updates = prepare_batch_inputs(order_ids, updates)
+
+    # ---- 阶段 2：独立连接 + 显式事务，取得写权限后再读库值 ----
+    raw = sqlite3.connect(str(db_path), timeout=10, isolation_level=None)
+    raw.row_factory = sqlite3.Row
+    raw.execute("PRAGMA foreign_keys=ON")
+    raw.execute("PRAGMA busy_timeout=10000")
+
+    # 统计“逻辑 SQL 语句”条数：每次 execute / executemany 各算 1 条
+    # （executemany 内部按行展开，trace 回调会按行计数，不能用它衡量语句数）。
+    # C 级连接的方法只读，无法 monkeypatch，因此用轻量代理包装。
+    class _CountingConn:
+        def __init__(self, inner: sqlite3.Connection):
+            self._inner = inner
+            self.sql_count = 0
+
+        def execute(self, sql: str, params: Any = ()):
+            self.sql_count += 1
+            return self._inner.execute(sql, params)
+
+        def executemany(self, sql: str, seq: Any):
+            self.sql_count += 1
+            return self._inner.executemany(sql, seq)
+
+        def close(self):
+            self._inner.close()
+
+    conn = _CountingConn(raw)
+    sql_count = 0
+    try:
+        # isolation_level=None 进入 autocommit 模式，由我们手动控制事务，
+        # 让 BEGIN IMMEDIATE 立即获取 RESERVED 写锁（兼容 Python 3.11/3.12）。
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            # 2.1 勾选 id 写入会话级临时表（按绑定参数上限分块；2000 个 id 仅 3 条 INSERT）
+            conn.execute(
+                "CREATE TEMP TABLE tmp_batch_pick "
+                "(row_no INTEGER PRIMARY KEY, order_id INTEGER NOT NULL)"
+            )
+            for start in range(0, len(unique_ids), BATCH_ID_CHUNK):
+                chunk = unique_ids[start:start + BATCH_ID_CHUNK]
+                conn.executemany(
+                    "INSERT INTO tmp_batch_pick(row_no, order_id) VALUES (?, ?)",
+                    [(start + idx + 1, oid) for idx, oid in enumerate(chunk)],
+                )
+
+            # 2.2 不存在的单：一条集合查询判定，命中即整笔报错回滚
+            missing = conn.execute(
+                """SELECT p.order_id AS order_id
+                   FROM tmp_batch_pick p
+                   LEFT JOIN repair_orders o ON o.id = p.order_id
+                   WHERE o.id IS NULL
+                   ORDER BY p.row_no"""
+            ).fetchall()
+            if missing:
+                raise EditError(
+                    f"维修单不存在：id={missing[0]['order_id']}"
+                    f"（共 {len(missing)} 张不存在），整笔回滚"
+                )
+
+            # 2.3 在取得写权限后的库值上做快照（row_no 保证与勾选顺序一致），
+            #     字段前后镜像完全由该快照生成，准备期间交错入库的单张更正不会被覆盖。
+            snapshot = conn.execute(
+                """SELECT p.row_no AS row_no, o.id AS order_id, o.order_no AS order_no,
+                          o.priority AS priority, o.handling_group AS handling_group
+                   FROM tmp_batch_pick p
+                   JOIN repair_orders o ON o.id = p.order_id
+                   ORDER BY p.row_no"""
+            ).fetchall()
+
+            all_changes: list[dict[str, Any]] = []
+            touched_order_nos: list[str] = []
+            seen_touched: set[int] = set()
+            for row in snapshot:
+                row_changes: list[dict[str, Any]] = []
+                for key, new_val in clean_updates.items():
+                    column = FIELD_SPECS[key]["column"]  # 白名单列名
+                    old_val = str(row[column] if row[column] is not None else "")
+                    if old_val != new_val:  # 无变化字段规则不变：不入镜像、不产生 UPDATE 差异
+                        row_changes.append(
+                            {
+                                "order_id": row["order_id"],
+                                "order_no": row["order_no"],
+                                "field": key,
+                                "field_label": FIELD_SPECS[key]["label"],
+                                "old": old_val,
+                                "new": new_val,
+                            }
+                        )
+                if row_changes:
+                    if row["order_id"] not in seen_touched:
+                        seen_touched.add(row["order_id"])
+                        touched_order_nos.append(row["order_no"])
+                    all_changes.extend(row_changes)
+
+            if not all_changes:
+                # 与旧规则一致：全部相同则拒绝生成提交号，事务回滚，不留任何痕迹
+                raise EditError("所选新值与当前值全部相同，没有实际变更，未生成提交号。")
+
+            ts = now_str()
+
+            # 2.4 集合式批改：每个被批改字段仅一条 UPDATE，只命中“新值与当前值不同”的行
+            #     （与镜像口径一致），代替旧实现逐单逐字段的上千条 UPDATE。
+            for key, new_val in clean_updates.items():
+                column = FIELD_SPECS[key]["column"]
+                conn.execute(
+                    f"""UPDATE repair_orders
+                        SET {column} = ?, updated_at = ?
+                        WHERE id IN (
+                            SELECT p.order_id FROM tmp_batch_pick p
+                            JOIN repair_orders o ON o.id = p.order_id
+                            WHERE COALESCE(o.{column}, '') <> ?
+                        )""",
+                    (new_val, ts, new_val),
+                )
+
+            # 2.5 台账写入（commits + commit_changes），结构/回执字段与旧实现完全一致；
+            #     任何写入失败都会抛异常并在下方 ROLLBACK，整笔回滚。
+            commit_no = _insert_commit_bulk(
+                conn,
+                kind="batch-edit",
+                note=note.strip() or f"批量批改 {len(touched_order_nos)} 张维修单的优先级/处理组",
+                actor=actor,
+                changes=all_changes,
+            )
+
+            # 2.6 提交前做 SQL 预算防御性自检：超预算则抛错走 ROLLBACK，绝不带着超标语句提交。
+            #     此时计数比最终值少最后一条 COMMIT（+1 后比较，口径与回执一致）。
+            if conn.sql_count + 1 > BATCH_SQL_BUDGET:
+                raise EditError(
+                    f"本笔批改已执行 SQL {conn.sql_count + 1} 条，超过预算 {BATCH_SQL_BUDGET} 条，整笔回滚。"
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            # 任何校验失败（不存在单/无变化/超预算）或台账/更新写入失败都在此整笔回滚。
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass  # 连接已处于异常态时，关闭连接也会自动回滚，避免掩盖原始异常
+            raise
+        finally:
+            # 事务结束即记下本笔事务的逻辑 SQL 条数（含 BEGIN/COMMIT 或 ROLLBACK、临时表操作）
+            sql_count = conn.sql_count
+    finally:
+        # 临时表为连接级对象，连接关闭即自动销毁；这里显式 DROP 一次且放在事务外，
+        # 因此不计入“批改事务”的 SQL 预算。
+        try:
+            raw.execute("DROP TABLE IF EXISTS temp.tmp_batch_pick")
+        except sqlite3.Error:
+            pass
+        conn.close()
+
     return {
         "commit_no": commit_no,
         "changes": all_changes,
-        "order_count": len(touched_nos),
-        "order_nos": touched_nos,
+        "order_count": len(touched_order_nos),
+        "order_nos": touched_order_nos,
+        "selected_count": len(unique_ids),
+        "selected_order_nos": [r["order_no"] for r in snapshot],
+        "unchanged_count": len(unique_ids) - len(touched_order_nos),
+        "field_change_count": len(all_changes),
+        "sql_count": sql_count,
+        "sql_budget": BATCH_SQL_BUDGET,
     }
 
 
@@ -741,21 +932,22 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         order_ids = request.form.getlist("order_ids")
         updates = {key: request.form.get(key, "") for key in BATCH_FIELDS}
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
-                outcome = batch_edit(
-                    conn,
-                    order_ids,
-                    updates,
-                    note=request.form.get("note", ""),
-                    actor="web-batch",
-                )
+            outcome = batch_edit(
+                order_ids,
+                updates,
+                app.config["DB_PATH"],
+                note=request.form.get("note", ""),
+                actor="web-batch",
+            )
         except EditError as exc:
             flash(str(exc), "error")
             return redirect(url_for("index") + "#batch")
 
         flash(
-            f"批量批改已提交，提交号 {outcome['commit_no']}："
-            f"涉及 {outcome['order_count']} 张维修单、{len(outcome['changes'])} 个字段变更。",
+            f"批量批改已提交，提交号 {outcome['commit_no']}：本次勾选 {outcome['selected_count']} 张"
+            f"（去重后），实际变更 {outcome['order_count']} 张、{outcome['field_change_count']} 个字段，"
+            f"无变化 {outcome['unchanged_count']} 张；整笔事务执行 SQL {outcome['sql_count']} 条"
+            f"（预算 {outcome['sql_budget']} 条，含临时表与事务语句）。",
             "success",
         )
         return redirect(url_for("index") + "#commits")
@@ -807,14 +999,13 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     def api_batch_edit():
         data = request.get_json(silent=True) or request.form
         try:
-            with db_conn(app.config["DB_PATH"]) as conn:
-                outcome = batch_edit(
-                    conn,
-                    data.get("order_ids") or [],
-                    {k: data.get(k) for k in BATCH_FIELDS},
-                    note=data.get("note", "") or "",
-                    actor="api-batch",
-                )
+            outcome = batch_edit(
+                data.get("order_ids") or [],
+                {k: data.get(k) for k in BATCH_FIELDS},
+                app.config["DB_PATH"],
+                note=data.get("note", "") or "",
+                actor="api-batch",
+            )
         except EditError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(outcome), 201

@@ -50,6 +50,9 @@
       </label>
       <input type="text" name="note" class="grow" maxlength="100"
              placeholder="备注（可选），例如：夜间统一调整处理组">
+      <div class="pick-counter" id="pick-counter" title="当前勾选的维修单张数（去重按勾选框计）">
+        已勾选 <strong id="pick-count">0</strong> 张
+      </div>
       <button class="btn btn-primary" type="submit">提交批量批改并取得提交号</button>
     </div>
 
@@ -88,7 +91,9 @@
       </table>
     </div>
     <p class="hint">提示：不选择字段（两项都为“不修改”）或新值与当前值完全相同时不会生成提交号；
-      每张单也可以点“单独更正”修改状态、经办人等其他字段。</p>
+      每张单也可以点“单独更正”修改状态、经办人等其他字段。夜间大批量（如 2000 张）批改走
+      临时表 + 集合式 SQL，整笔事务的 SQL 条数恒定在十余条（预算 200 条内，含临时表与事务语句），
+      提交后 flash 会显示本次勾选/实际变更/无变化张数与实际 SQL 条数。</p>
   </form>
 </section>
 
@@ -144,13 +149,20 @@
             <td><span class="kind-pill kind-{{ c.kind }}">{{ KIND_LABELS.get(c.kind, c.kind) }}</span></td>
             <td>
               <div class="commit-note">{{ c.note }}</div>
+              {% set chips = changes_by.get(c.commit_no, []) %}
               <div class="chip-list">
-                {% for ch in changes_by.get(c.commit_no, []) %}
+                {% for ch in chips[:12] %}
                   <span class="change-chip" title="{{ ch.order_no }} {{ ch.field_label }}">
                     {{ ch.order_no }} · {{ ch.field_label }}：
                     <span class="chip-old">{{ ch.old_value }}</span> → <span class="chip-new">{{ ch.new_value }}</span>
                   </span>
                 {% endfor %}
+                {% if chips|length > 12 %}
+                  <span class="change-chip chip-more"
+                        title="大批量提交仅展示前 12 条字段镜像，完整镜像在 commit_changes 表，可经 /api/commits 查看">
+                    其余 {{ chips|length - 12 }} 项镜像已折叠（共 {{ chips|length }} 项，见 /api/commits）
+                  </span>
+                {% endif %}
               </div>
             </td>
             <td class="small muted">

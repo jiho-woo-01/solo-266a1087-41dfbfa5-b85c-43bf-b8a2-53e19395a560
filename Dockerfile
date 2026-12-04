@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY app.py ./
 COPY templates ./templates
 COPY static ./static
+COPY scripts ./scripts
 
 # 数据目录（compose 中以命名卷挂载，SQLite 文件持久化）
 RUN mkdir -p /app/data
